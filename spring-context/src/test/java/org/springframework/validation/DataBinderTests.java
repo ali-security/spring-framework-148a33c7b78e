@@ -701,11 +701,143 @@ public class DataBinderTests {
 	}
 
 	@Test  // gh-28147
-	public void testSetDisallowedFieldsStoresCanonicalLowercasePatterns() {
+	public void testSetDisallowedFieldsStoresCanonicalPatterns() {
 		DataBinder binder = new DataBinder(new TestBean());
 		binder.setDisallowedFields("Age", "SomeMap['KEY3']", "SPOUSE.*");
 
-		assertArrayEquals(new String[] {"age", "somemap[key3]", "spouse.*"}, binder.getDisallowedFields());
+		assertArrayEquals(new String[] {"Age", "SomeMap[KEY3]", "SPOUSE.*"}, binder.getDisallowedFields());
+	}
+
+	@Test  // CVE-2025-22233
+	public void testDisallowedFieldPatternMatchesIgnoreCase() {
+		DataBinder binder = new DataBinder(new TestBean());
+		binder.setDisallowedFields("spouse.*");
+
+		assertFalse("SPOUSE.NAME must be disallowed", binder.isAllowed("SPOUSE.NAME"));
+		assertFalse("Spouse.Name must be disallowed", binder.isAllowed("Spouse.Name"));
+		assertFalse("spouse.name must be disallowed", binder.isAllowed("spouse.name"));
+	}
+
+	@Test  // CVE-2025-22233
+	public void testGetDisallowedFieldsPreservesOriginalCase() {
+		DataBinder binder = new DataBinder(new TestBean());
+		binder.setDisallowedFields("Name", "SPOUSE.*");
+
+		String[] fields = binder.getDisallowedFields();
+		assertEquals("Name", fields[0]);
+		assertEquals("SPOUSE.*", fields[1]);
+	}
+
+	@Test  // CVE-2025-22233
+	public void testDisallowedFieldPatternsMatchIgnoreCase() {
+		DataBinder binder = new DataBinder(new TestBean());
+		binder.setDisallowedFields("AGE", "*Name", "some*Array", "*MAP*", "spouse.*.AGE");
+
+		assertFalse(binder.isAllowed("age"));
+		assertFalse(binder.isAllowed("Age"));
+		assertFalse(binder.isAllowed("nickname"));
+		assertFalse(binder.isAllowed("NickNAME"));
+		assertFalse(binder.isAllowed("SomeIntArray"));
+		assertFalse(binder.isAllowed("SOMEINTEGERARRAY"));
+		assertFalse(binder.isAllowed("someMap[key1]"));
+		assertFalse(binder.isAllowed("NESTEDmapBEAN"));
+		assertFalse(binder.isAllowed("Spouse.Spouse.Age"));
+		assertTrue(binder.isAllowed("ages"));
+		assertTrue(binder.isAllowed("someArrayX"));
+		assertTrue(binder.isAllowed("spouse.age"));
+		assertTrue(binder.isAllowed("jedi"));
+	}
+
+	@Test  // CVE-2025-22233
+	public void testBindingWithDisallowedFieldIgnoresCaseOfDotlessI() throws Exception {
+		UppercasePropertyBean target = new UppercasePropertyBean();
+		target.setID("original");
+		DataBinder binder = new DataBinder(target);
+		binder.setDisallowedFields("ID");
+		MutablePropertyValues pvs = new MutablePropertyValues();
+		// U+0131 LATIN SMALL LETTER DOTLESS I: upper case is 'I', so the bean
+		// property "ID" is resolved, yet "ıD".toLowerCase() is not "id"
+		pvs.add("ıD", "hacked");
+
+		binder.bind(pvs);
+		binder.close();
+		assertEquals("did not change ID", "original", target.getID());
+		String[] suppressedFields = binder.getBindingResult().getSuppressedFields();
+		assertEquals(1, suppressedFields.length);
+		assertEquals("ıD", suppressedFields[0]);
+	}
+
+	@Test  // CVE-2025-22233
+	public void testBindingWithDisallowedFieldIgnoresCaseOfLongS() throws Exception {
+		UppercasePropertyBean target = new UppercasePropertyBean();
+		target.setSSN("original");
+		DataBinder binder = new DataBinder(target);
+		binder.setDisallowedFields("ssn");
+		MutablePropertyValues pvs = new MutablePropertyValues();
+		// U+017F LATIN SMALL LETTER LONG S: upper case is 'S', so the bean
+		// property "SSN" is resolved, yet "ſSN".toLowerCase() is not "ssn"
+		pvs.add("ſSN", "hacked");
+
+		binder.bind(pvs);
+		binder.close();
+		assertEquals("did not change SSN", "original", target.getSSN());
+		String[] suppressedFields = binder.getBindingResult().getSuppressedFields();
+		assertEquals(1, suppressedFields.length);
+		assertEquals("ſSN", suppressedFields[0]);
+	}
+
+	@Test  // CVE-2025-22233
+	public void testBindingWithDisallowedFieldIsLocaleIndependent() throws Exception {
+		Locale original = Locale.getDefault();
+		try {
+			Locale.setDefault(new Locale("tr", "TR"));
+			TestBean target = new TestBean();
+			target.setSomeIntArray(new int[] {1});
+			DataBinder binder = new DataBinder(target);
+			// "someIntArray".toLowerCase() is "someıntarray" in the Turkish locale
+			binder.setDisallowedFields("someintarray");
+			MutablePropertyValues pvs = new MutablePropertyValues();
+			pvs.add("name", "Rod");
+			pvs.add("someIntArray", "42");
+
+			binder.bind(pvs);
+			binder.close();
+			assertEquals("changed name correctly", "Rod", target.getName());
+			assertArrayEquals("did not change someIntArray", new int[] {1}, target.getSomeIntArray());
+			String[] suppressedFields = binder.getBindingResult().getSuppressedFields();
+			assertEquals(1, suppressedFields.length);
+			assertEquals("someIntArray", suppressedFields[0]);
+		}
+		finally {
+			Locale.setDefault(original);
+		}
+	}
+
+	@Test  // CVE-2025-22233
+	public void testBindingWithMixedCaseDisallowedFieldsFromSubclass() throws Exception {
+		TestBean rod = new TestBean();
+		rod.setAge(10);
+		rod.setSpouse(new TestBean());
+		DataBinder binder = new DataBinder(rod) {
+			@Override
+			public String[] getDisallowedFields() {
+				return new String[] {"Age", "Spouse.*"};
+			}
+		};
+		MutablePropertyValues pvs = new MutablePropertyValues();
+		pvs.add("name", "Rod");
+		pvs.add("age", "32");
+		pvs.add("spouse.name", "Kerry");
+
+		binder.bind(pvs);
+		binder.close();
+		assertEquals("changed name correctly", "Rod", rod.getName());
+		assertEquals("did not change age", 10, rod.getAge());
+		assertNull("did not change spouse's name", rod.getSpouse().getName());
+		String[] suppressedFields = binder.getBindingResult().getSuppressedFields();
+		assertEquals(2, suppressedFields.length);
+		assertTrue(ObjectUtils.containsElement(suppressedFields, "age"));
+		assertTrue(ObjectUtils.containsElement(suppressedFields, "spouse.name"));
 	}
 
 	@Test
@@ -2193,6 +2325,30 @@ public class DataBinderTests {
 		@Override
 		public String convert(NameBean source) {
 			return "[" + source.getName() + "]";
+		}
+	}
+
+
+	public static class UppercasePropertyBean {
+
+		private String id;
+
+		private String ssn;
+
+		public String getID() {
+			return id;
+		}
+
+		public void setID(String id) {
+			this.id = id;
+		}
+
+		public String getSSN() {
+			return ssn;
+		}
+
+		public void setSSN(String ssn) {
+			this.ssn = ssn;
 		}
 	}
 
